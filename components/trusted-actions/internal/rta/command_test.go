@@ -16,13 +16,22 @@ import (
 
 func execute(t *testing.T, args ...string) (stdout string, err error) {
 	t.Helper()
+	stdout, _, err = executeBoth(t, args...)
+	return stdout, err
+}
+
+// executeBoth captures stdout and stderr separately: stdout carries action
+// payloads, stderr carries execution metadata and diagnostics.
+func executeBoth(t *testing.T, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
 	cmd := NewCommand()
 	outBuf := &bytes.Buffer{}
+	errBuf := &bytes.Buffer{}
 	cmd.SetOut(outBuf)
-	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetErr(errBuf)
 	cmd.SetArgs(args)
 	err = cmd.Execute()
-	return outBuf.String(), err
+	return outBuf.String(), errBuf.String(), err
 }
 
 // --- Root command ---
@@ -103,7 +112,7 @@ func TestVersion_JSON(t *testing.T) {
 }
 
 func TestVersion_InvalidFormat(t *testing.T) {
-	_, err := execute(t, "version", "-o", "yaml")
+	_, err := execute(t, "version", "-o", "xml")
 	if err == nil {
 		t.Fatal("expected error for invalid format")
 	}
@@ -261,17 +270,17 @@ func TestActionRun_NoWait_Text(t *testing.T) {
 	srv := serveRunNoWait(t, exec)
 	defer srv.Close()
 
-	stdout, err := execute(t, "action", "run", "get",
+	stdout, stderr, err := executeBoth(t, "action", "run", "get",
 		"--server", srv.URL, "--token", "tok",
 		"--cluster", "c1", "--audit-reference-link", "OHSS-1", "--no-wait")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "submitted") {
-		t.Errorf("expected 'submitted' in output: %s", stdout)
+	if stdout != "" {
+		t.Errorf("expected empty stdout, got: %s", stdout)
 	}
-	if !strings.Contains(stdout, exec.Id.String()) {
-		t.Errorf("expected execution ID in output: %s", stdout)
+	if !strings.Contains(stderr, "submitted") || !strings.Contains(stderr, exec.Id.String()) {
+		t.Errorf("expected submitted line with execution ID on stderr, got: %s", stderr)
 	}
 }
 
@@ -311,6 +320,143 @@ func TestActionRun_BadParam(t *testing.T) {
 	}
 }
 
+func TestActionRun_PositionalGetParams(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		want    map[string]string
+		wantNot []string
+		fail    bool
+	}{
+		{
+			name: "resource only",
+			args: []string{"pods"},
+			want: map[string]string{"resource": "pods", "version": "v1"},
+		},
+		{
+			name: "resource and name with namespace flag",
+			args: []string{"pods", "my-pod"},
+			want: map[string]string{"resource": "pods", "name": "my-pod", "namespace": "ns1", "version": "v1"},
+		},
+		{
+			name: "group-qualified resource without version fails fast",
+			args: []string{"deployments.apps", "my-deploy"},
+			fail: true,
+		},
+		{
+			name: "group and version qualified",
+			args: []string{"deployments.apps/v1"},
+			want: map[string]string{"resource": "deployments", "group": "apps", "version": "v1"},
+		},
+		{
+			name:    "core resource explicit version",
+			args:    []string{"pods/v1"},
+			want:    map[string]string{"resource": "pods", "version": "v1"},
+			wantNot: []string{"group"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, requests := serveRunCapture(t, makeExecution("pending"))
+			defer srv.Close()
+
+			args := append([]string{"action", "run", "get", "--server", srv.URL, "--token", "tok",
+				"--cluster", "c1", "-l", "OHSS-1", "--no-wait", "-n", "ns1"}, tc.args...)
+			_, err := execute(t, args...)
+			if tc.fail {
+				if err == nil {
+					t.Fatal("expected usage error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := paramsFromRequest(t, requests)
+			for k, v := range tc.want {
+				if got[k] != v {
+					t.Errorf("param %q = %q, want %q (all: %v)", k, got[k], v, got)
+				}
+			}
+			for _, k := range tc.wantNot {
+				if _, ok := got[k]; ok {
+					t.Errorf("param %q should not be set (all: %v)", k, got)
+				}
+			}
+		})
+	}
+}
+
+func TestActionRun_GroupWithoutVersionFailsFast(t *testing.T) {
+	_, err := execute(t, "action", "run", "get",
+		"--server", "http://unused", "--token", "tok",
+		"--cluster", "c1", "-l", "OHSS-1", "deployments.apps", "-n", "default")
+	if err == nil {
+		t.Fatal("expected error for group without version")
+	}
+	if !strings.Contains(err.Error(), "needs a version") {
+		t.Errorf("unexpected error: %s", err)
+	}
+}
+
+func TestActionRun_ParamOverridesPositional(t *testing.T) {
+	srv, requests := serveRunCapture(t, makeExecution("pending"))
+	defer srv.Close()
+
+	_, err := execute(t, "action", "run", "get",
+		"--server", srv.URL, "--token", "tok",
+		"--cluster", "c1", "-l", "OHSS-1", "--no-wait",
+		"pods", "-n", "ignored-ns", "--param", "namespace=real-ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := paramsFromRequest(t, requests)
+	if got["resource"] != "pods" || got["namespace"] != "real-ns" {
+		t.Errorf("expected --param to win over positional/flag, got: %v", got)
+	}
+}
+
+func TestActionRun_NamespaceFlagForNonGetActions(t *testing.T) {
+	t.Run("delete honors -n", func(t *testing.T) {
+		srv, requests := serveRunCapture(t, makeExecution("pending"))
+		defer srv.Close()
+
+		_, err := execute(t, "action", "run", "delete",
+			"--server", srv.URL, "--token", "tok",
+			"--cluster", "c1", "-l", "OHSS-1", "--no-wait", "-n", "ns1",
+			"--param", "resource=pods", "--param", "name=x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := paramsFromRequest(t, requests)["namespace"]; got != "ns1" {
+			t.Errorf("namespace param = %q, want ns1", got)
+		}
+	})
+	t.Run("-n rejected for action without namespace param", func(t *testing.T) {
+		_, err := execute(t, "action", "run", "describe-nodes",
+			"--server", "http://unused", "--token", "tok",
+			"--cluster", "c1", "-l", "OHSS-1", "-n", "ns1")
+		if err == nil {
+			t.Fatal("expected error for -n on namespace-less action")
+		}
+		if !strings.Contains(err.Error(), "has no namespace parameter") {
+			t.Errorf("unexpected error: %s", err)
+		}
+	})
+}
+
+func TestActionRun_NonGetRejectsPositionals(t *testing.T) {
+	_, err := execute(t, "action", "run", "describe-nodes",
+		"--server", "http://unused", "--token", "tok",
+		"--cluster", "c1", "-l", "OHSS-1", "unexpected-arg")
+	if err == nil {
+		t.Fatal("expected error for positional argument on non-get action")
+	}
+	if !strings.Contains(err.Error(), "unexpected argument") {
+		t.Errorf("unexpected error: %s", err)
+	}
+}
+
 func TestActionRun_DefaultsVersion(t *testing.T) {
 	for _, action := range []string{"get", "patch", "delete"} {
 		t.Run(action, func(t *testing.T) {
@@ -332,20 +478,22 @@ func TestActionRun_DefaultsVersion(t *testing.T) {
 }
 
 // TestActionRun_VersionDefault covers when the CLI adds version=v1: only for
-// core-group Kubernetes actions whose caller left version empty. Named groups
-// must not be defaulted, and aws-get rejects unknown params.
+// core-group Kubernetes actions whose caller left version empty. A named group
+// without a version can never resolve to a GVR, so the CLI fails fast rather
+// than submitting an unexecutable request; aws-get rejects unknown params.
 func TestActionRun_VersionDefault(t *testing.T) {
 	tests := []struct {
 		name, action string
 		params       []string
 		want         string // "" means no version param is sent
+		wantErr      string // non-empty means the CLI rejects the request
 	}{
-		{"DefaultsVersionWithNoParams", "get", nil, "v1"},
-		{"ExplicitVersionWins", "get", []string{"resource=pods", "version=v1beta1"}, "v1beta1"},
-		{"EmptyVersionDefaults", "get", []string{"resource=pods", "version="}, "v1"},
-		{"NoVersionDefaultWithGroup", "get", []string{"group=apps", "resource=deployments"}, ""},
-		{"EmptyGroupDefaultsVersion", "get", []string{"group=", "resource=pods"}, "v1"},
-		{"NoVersionDefaultForAWS", "aws-get", []string{"resource=ec2-instances"}, ""},
+		{"DefaultsVersionWithNoParams", "get", nil, "v1", ""},
+		{"ExplicitVersionWins", "get", []string{"resource=pods", "version=v1beta1"}, "v1beta1", ""},
+		{"EmptyVersionDefaults", "get", []string{"resource=pods", "version="}, "v1", ""},
+		{"NoVersionDefaultWithGroup", "get", []string{"group=apps", "resource=deployments"}, "", "needs a version"},
+		{"EmptyGroupDefaultsVersion", "get", []string{"group=", "resource=pods"}, "v1", ""},
+		{"NoVersionDefaultForAWS", "aws-get", []string{"resource=ec2-instances"}, "", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -358,7 +506,17 @@ func TestActionRun_VersionDefault(t *testing.T) {
 			for _, p := range tc.params {
 				args = append(args, "--param", p)
 			}
-			if _, err := execute(t, args...); err != nil {
+			_, err := execute(t, args...)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("unexpected error: %s", err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			got, ok := paramsFromRequest(t, requests)["version"]
@@ -389,6 +547,44 @@ func TestTakesDefaultVersion_MatchesCatalog(t *testing.T) {
 		}
 		if catalogDefault != "" && catalogDefault != defaultKubeAPIVersion {
 			t.Errorf("catalog version default for %q = %q, want %q", a.Name, catalogDefault, defaultKubeAPIVersion)
+		}
+	}
+}
+
+// TestTakesNamespace_MatchesCatalog keeps the CLI's hardcoded namespace
+// param set in step with the catalog, mirroring the version-default guard
+// above: the CLI must not import internal/catalog at runtime (it would pull
+// the AWS SDK into the binary), so the mirror set drifts loudly instead.
+func TestTakesNamespace_MatchesCatalog(t *testing.T) {
+	for _, a := range catalog.New().All() {
+		catalogNamespace := false
+		for _, p := range a.Params {
+			if p.Name == "namespace" {
+				catalogNamespace = true
+			}
+		}
+		if got := takesNamespace(a.Name); got != catalogNamespace {
+			t.Errorf("takesNamespace(%q) = %v, but catalog declares namespace = %v", a.Name, got, catalogNamespace)
+		}
+	}
+}
+
+// TestKnownActions_MatchesCatalog keeps the CLI's mirrored action-name set
+// in step with the catalog, so client-side checks never misreport a
+// server-known action as unknown or vice versa.
+func TestKnownActions_MatchesCatalog(t *testing.T) {
+	known := knownActions()
+	if len(known) == 0 {
+		t.Fatal("knownActions is empty")
+	}
+	for _, a := range catalog.New().All() {
+		if !known[a.Name] {
+			t.Errorf("action %q is registered in the catalog but missing from knownActions", a.Name)
+		}
+	}
+	for name := range known {
+		if _, ok := catalog.New().Get(name); !ok {
+			t.Errorf("knownActions contains %q, but the catalog does not register it", name)
 		}
 	}
 }
@@ -474,21 +670,63 @@ func TestExecutionGet_MissingArg(t *testing.T) {
 
 func TestExecutionOutput_Text(t *testing.T) {
 	output := openapi.ExecutionOutput{
-		Message:   "listed 3 pods",
-		Resources: []map[string]interface{}{{"kind": "Pod", "name": "p1"}},
+		Message: "listed 3 pods",
+		Resources: []map[string]interface{}{{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]interface{}{"name": "p1"},
+		}},
 	}
 	srv := serveJSON(t, basePath+"/runs/abc/output", output)
 	defer srv.Close()
 
-	stdout, err := execute(t, "execution", "output", "abc", "--server", srv.URL, "--token", "tok")
+	stdout, stderr, err := executeBoth(t, "execution", "output", "abc", "--server", srv.URL, "--token", "tok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout, "listed 3 pods") {
-		t.Errorf("expected message: %s", stdout)
+	// text mode: resources print as YAML documents on stdout.
+	if !strings.Contains(stdout, "kind: Pod") || !strings.Contains(stdout, "name: p1") {
+		t.Errorf("expected YAML resource document, got: %s", stdout)
 	}
-	if !strings.Contains(stdout, "Resources (1)") {
-		t.Errorf("expected resources count: %s", stdout)
+	if strings.Contains(stdout, "listed 3 pods") {
+		t.Errorf("expected no action message on stdout, got: %s", stdout)
+	}
+	if !strings.Contains(stderr, "listed 3 pods") {
+		t.Errorf("expected action message on stderr, got: %s", stderr)
+	}
+}
+
+func TestExecutionOutput_Table(t *testing.T) {
+	output := openapi.ExecutionOutput{
+		Message: "listed 3 pods",
+		Resources: []map[string]interface{}{{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]interface{}{"name": "p1"},
+		}},
+	}
+	srv := serveJSON(t, basePath+"/runs/abc/output", output)
+	defer srv.Close()
+
+	stdout, _, err := executeBoth(t, "execution", "output", "abc", "--server", srv.URL, "--token", "tok", "-o", "table")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "NAME") {
+		t.Errorf("expected table header: %s", stdout)
+	}
+	if !strings.Contains(stdout, "p1") {
+		t.Errorf("expected pod name in table: %s", stdout)
+	}
+}
+
+func TestExecutionOutput_YAMLRejected(t *testing.T) {
+	_, err := execute(t, "execution", "output", "abc", "--server", "http://unused", "--token", "tok", "-o", "yaml")
+	if err == nil {
+		t.Fatal("expected error for removed yaml format")
+	}
+	if !strings.Contains(err.Error(), "invalid --output") {
+		t.Errorf("unexpected error: %s", err)
 	}
 }
 

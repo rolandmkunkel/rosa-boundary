@@ -3,6 +3,7 @@ package rta
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -94,7 +95,7 @@ func TestExecutionTailPoll(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = writeJSON(w, openapi.ExecutionOutput{Message: "output for " + id, Resources: []map[string]any{{"kind": "Pod"}}})
+			_ = writeJSON(w, openapi.ExecutionOutput{Message: "output for " + id, Resources: []map[string]any{{"kind": "Pod", "metadata": map[string]any{"name": "pod-1"}}}})
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -105,15 +106,16 @@ func TestExecutionTailPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out, diagnostics bytes.Buffer
-	tail := executionTail{client: client, cluster: "one", out: &out, diagnostics: &diagnostics,
+	var out, diag bytes.Buffer
+	tail := executionTail{client: client, cluster: "one", out: &out, diagnostics: &diag,
+		yaml: newYAMLPrinter(),
 		seen: make(map[uuid.UUID]bool), tracked: make(map[uuid.UUID]openapi.Execution)}
 	if err := tail.snapshot(t.Context(), tailDefaultLines, false); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := out.String()
-	if lines := strings.Count(snapshot, "\n"); lines != 2 || !strings.Contains(snapshot, old.Id.String()+"  get  "+base.Format(time.RFC3339Nano)+"  pending") {
-		t.Fatalf("unexpected snapshot: %q", snapshot)
+	listing := diag.String()
+	if lines := strings.Count(listing, "\n"); lines != 2 || !strings.Contains(listing, old.Id.String()+"  get  "+base.Format(time.RFC3339Nano)+"  pending") {
+		t.Fatalf("unexpected listing: %q", listing)
 	}
 	for step := 1; step <= 4; step++ {
 		phase = step
@@ -124,13 +126,20 @@ func TestExecutionTailPoll(t *testing.T) {
 		if fmt.Sprint(pages) != "[1 2]" {
 			t.Fatalf("phase %d: pages = %v", phase, pages)
 		}
-		if step == 1 && (out.String() != snapshot || !strings.Contains(diagnostics.String(), "503")) {
-			t.Fatal("interrupted pagination should leave the snapshot intact and report a retry")
+		if step == 1 {
+			// Interrupted pagination emits no run lines; only the retry
+			// diagnostic appears, on stderr, leaving stdout untouched.
+			if out.Len() != 0 {
+				t.Fatalf("interrupted pagination must not write to stdout, got: %q", out.String())
+			}
+			if !strings.Contains(diag.String(), "503") {
+				t.Fatal("interrupted pagination should report a retry on stderr")
+			}
 		}
 	}
 	for _, run := range append(burst, old, lateTie) {
 		id := run.Id.String()
-		if strings.Count(out.String(), id+"  get") != 1 || strings.Count(out.String(), id+"  result:") != 1 {
+		if strings.Count(diag.String(), id+"  get") != 1 || strings.Count(diag.String(), id+"  result:") != 1 {
 			t.Errorf("expected exactly one listing and result for %s", id)
 		}
 		if run.Status != "failed" && outputReads[id] != 1 {
@@ -140,13 +149,104 @@ func TestExecutionTailPoll(t *testing.T) {
 	if outputReads[history.Id.String()] != 0 || outputReads[failed.Id.String()] != 0 {
 		t.Fatal("unexpected output fetch for historical terminal run or failure")
 	}
-	for _, want := range []string{`"kind": "Pod"`, "output for " + old.Id.String(), reason, "No output available."} {
-		if strings.Count(out.String(), want) == 0 {
-			t.Errorf("missing %q", want)
+	for _, want := range []string{"output for " + old.Id.String(), reason, "No output available."} {
+		if strings.Count(diag.String(), want) == 0 {
+			t.Errorf("missing %q on stderr", want)
 		}
+	}
+	// stdout: only YAML payload documents, '---' separated across runs; the
+	// listing and diagnostics never leak into it.
+	stdoutPayload := out.String()
+	for _, want := range []string{"kind: Pod", "name: pod-1", "---"} {
+		if strings.Count(stdoutPayload, want) == 0 {
+			t.Errorf("missing %q on stdout", want)
+		}
+	}
+	if strings.Contains(stdoutPayload, "result:") || strings.Contains(stdoutPayload, "output for") {
+		t.Errorf("diagnostics leaked to stdout: %q", stdoutPayload)
 	}
 	if len(tail.tracked) != 0 {
 		t.Errorf("finished runs still tracked: %d", len(tail.tracked))
+	}
+}
+
+func TestExecutionTailJSONAndFormatValidation(t *testing.T) {
+	// -o json must produce a parseable ExecutionOutput JSON doc on stdout,
+	// not YAML; and invalid formats must be rejected like every subcommand.
+	run := openapi.Execution{Id: uuid.New(), Action: "get", CreatedAt: time.Now().UTC(), Status: "succeeded", TargetCluster: "one"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/output") {
+			_ = writeJSON(w, openapi.ExecutionOutput{Message: "listed 1 pods", Resources: []map[string]any{{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "pod-1"}}}})
+			return
+		}
+		_ = writeJSON(w, openapi.ExecutionList{Items: []openapi.Execution{run}, Total: 1})
+	}))
+	defer server.Close()
+
+	// json: drive one poll through result(); the run is pre-tracked as
+	// terminal so result() fetches and prints its output.
+	client, err := NewClient(server.URL, WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var out, diag bytes.Buffer
+	tail := executionTail{client: client, cluster: "one", out: &out, diagnostics: &diag, format: "json",
+		yaml: newYAMLPrinter(), seen: make(map[uuid.UUID]bool), tracked: make(map[uuid.UUID]openapi.Execution)}
+	tail.seen[run.Id] = true
+	tail.tracked[run.Id] = openapi.Execution{Id: run.Id, Action: "get", CreatedAt: run.CreatedAt, Status: "succeeded", TargetCluster: "one"}
+	if err := tail.poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var decoded openapi.ExecutionOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &decoded); err != nil {
+		t.Fatalf("stdout is not JSON: %v\nstdout: %q", err, out.String())
+	}
+	if len(decoded.Resources) == 0 {
+		t.Errorf("expected resources in JSON output, got: %q", out.String())
+	}
+
+	// invalid format rejected at the cobra layer.
+	cmd := NewCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetArgs([]string{"execution", "tail", "--cluster", "one", "-o", "yaml", "--server", server.URL, "--token", "test"})
+	if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "invalid --output") {
+		t.Fatalf("expected invalid --output error, got %v", err)
+	}
+}
+
+func TestExecutionTailJSONNotFoundSwallow(t *testing.T) {
+	// A 404 on the output fetch is swallowed (tailNotFound): stdout stays
+	// empty and the run is reported on stderr as no output available — in
+	// json mode too, so consumers see no partial document.
+	run := openapi.Execution{Id: uuid.New(), Action: "get", CreatedAt: time.Now().UTC(), Status: "succeeded", TargetCluster: "one"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/output") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = writeJSON(w, openapi.ExecutionList{Items: []openapi.Execution{run}, Total: 1})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, WithToken("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var out, diag bytes.Buffer
+	tail := executionTail{client: client, cluster: "one", out: &out, diagnostics: &diag, format: "json",
+		yaml: newYAMLPrinter(), seen: make(map[uuid.UUID]bool), tracked: make(map[uuid.UUID]openapi.Execution)}
+	tail.seen[run.Id] = true
+	tail.tracked[run.Id] = run
+	if err := tail.poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("expected empty stdout after swallowed 404, got: %q", out.String())
+	}
+	if !strings.Contains(diag.String(), "No output available.") {
+		t.Errorf("expected no-output line on stderr, got: %q", diag.String())
 	}
 }
 
@@ -383,6 +483,7 @@ func TestExecutionTailLookback(t *testing.T) {
 			var out bytes.Buffer
 			cmd := NewCommand()
 			cmd.SetOut(&out)
+			cmd.SetErr(&out)
 			cmd.SetArgs(append([]string{"execution", "tail", "--cluster", "one", "--no-follow", "--server", server.URL, "--token", "test"}, tt.args...))
 			if err := cmd.ExecuteContext(t.Context()); err != nil {
 				t.Fatal(err)

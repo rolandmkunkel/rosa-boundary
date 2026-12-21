@@ -116,11 +116,18 @@ func (g *commandGroup) actionDescribeCommand() *cobra.Command {
 
 func (g *commandGroup) actionRunCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "run <action>",
+		Use:   "run <action> [resource] [name]",
 		Short: "Execute a trusted action on a cluster",
-		Long:  "Submit an action for execution. By default, waits for completion and displays the output.",
-		Example: `  rta action run get --cluster 1234 --audit-reference-link OHSS-1234 --param resource=pods --param namespace=openshift-monitoring
-  rta action run get --cluster 1234 -l OHSS-1234 --param group=apps --param version=v1 --param resource=deployments --param namespace=openshift-monitoring
+		Long: `Submit an action for execution. By default, waits for completion and displays the output.
+
+For the kube get action, positional arguments follow the oc form:
+  rta action run get pods -n openshift-monitoring
+  rta action run get deployments.apps/v1 -n openshift-monitoring my-deployment
+
+Other actions take parameters via --param key=value.`,
+		Example: `  rta action run get --cluster 1234 -l OHSS-1234 --param resource=pods --param namespace=openshift-monitoring
+  rta action run get --cluster 1234 -l OHSS-1234 pods -n openshift-monitoring
+  rta action run get --cluster 1234 -l OHSS-1234 deployments.apps/v1 -n openshift-monitoring my-deployment
   rta action run describe-nodes --cluster 1234 -l OHSS-1234
   rta action run get --cluster 1234 -l OHSS-1234 --param resource=pods --no-wait
 
@@ -129,13 +136,13 @@ available parameters, their defaults, and which ones are required. For get,
 patch, and delete on core resources (no group), the CLI sends version=v1
 unless a non-empty --param version is given. Resources in a named group must
 set version explicitly.`,
-		Args: requiredArgs("action name"),
+		Args: actionRunArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateFormat(cmd); err != nil {
 				return err
 			}
 
-			params, err := parseParams(cmd, args[0])
+			params, err := parseParams(cmd, args[0], args[1:])
 			if err != nil {
 				return err
 			}
@@ -168,7 +175,7 @@ set version explicitly.`,
 				if isJSON(cmd) {
 					return writeJSON(cmd.OutOrStdout(), exec)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Execution %s submitted (status: %s)\n", exec.Id, exec.Status)
+				fmt.Fprintf(cmd.ErrOrStderr(), "Execution %s submitted (status: %s)\n", exec.Id, exec.Status)
 				return nil
 			}
 
@@ -196,19 +203,21 @@ set version explicitly.`,
 				return nil
 			}
 
-			w := cmd.OutOrStdout()
-			fmt.Fprintf(w, "Execution:  %s\n", exec.Id)
-			fmt.Fprintf(w, "Action:     %s\n", exec.Action)
-			fmt.Fprintf(w, "Cluster:    %s\n", exec.TargetCluster)
-			fmt.Fprintf(w, "Status:     %s\n", exec.Status)
+			// stdout carries only the action payload; the execution summary is
+			// trusted-action metadata, so it follows other diagnostics on stderr.
+			diag := cmd.ErrOrStderr()
+			fmt.Fprintf(diag, "Execution:  %s\n", exec.Id)
+			fmt.Fprintf(diag, "Action:     %s\n", exec.Action)
+			fmt.Fprintf(diag, "Cluster:    %s\n", exec.TargetCluster)
+			fmt.Fprintf(diag, "Status:     %s\n", exec.Status)
 			if exec.Reason != nil {
-				fmt.Fprintf(w, "Reason:     %s\n", *exec.Reason)
+				fmt.Fprintf(diag, "Reason:     %s\n", *exec.Reason)
 			}
 			if exec.DurationSeconds != nil {
-				fmt.Fprintf(w, "Duration:   %ds\n", *exec.DurationSeconds)
+				fmt.Fprintf(diag, "Duration:   %ds\n", *exec.DurationSeconds)
 			}
 			if dryRun {
-				fmt.Fprintln(w, "\nDry run: no changes were made.")
+				fmt.Fprintln(diag, "Dry run: no changes were made.")
 			}
 
 			if exec.Status == "succeeded" {
@@ -217,11 +226,14 @@ set version explicitly.`,
 					return fmt.Errorf("fetch output: %w", err)
 				}
 				if output.Message != "" {
-					fmt.Fprintf(w, "\n%s\n", output.Message)
+					fmt.Fprintln(diag, output.Message)
 				}
+				w := cmd.OutOrStdout()
 				if len(output.Resources) > 0 {
-					fmt.Fprintf(w, "\nResources (%d):\n", len(output.Resources))
-					if err := writeJSON(w, output.Resources); err != nil {
+					if outputFormat(cmd) == "table" {
+						fmt.Fprintf(w, "\nResources (%d):\n", len(output.Resources))
+					}
+					if err := writeResources(cmd, w, output.Resources); err != nil {
 						return err
 					}
 				}
@@ -239,6 +251,7 @@ set version explicitly.`,
 	}
 	cmd.Flags().String("cluster", "", "Target cluster ID (required)")
 	cmd.Flags().StringP(auditReferenceFlag, "l", "", auditReferenceHelp)
+	cmd.Flags().StringP("namespace", "n", "", "Target namespace, for actions with a namespace parameter (get, patch, delete, rollout-restart, logs)")
 	cmd.Flags().StringSlice("param", nil, "Action parameter as key=value (repeatable)")
 	cmd.Flags().Bool("force", false, "Override safety preconditions")
 	cmd.Flags().Bool("dry-run", false, "Preview the action without executing")
@@ -271,15 +284,121 @@ func takesDefaultVersion(action string) bool {
 	return false
 }
 
-func parseParams(cmd *cobra.Command, action string) (*map[string]string, error) {
+// takesNamespace reports whether action declares a namespace param, so -n
+// can fill it. This mirrors the catalog registrations in
+// internal/catalog/catalog.go, where get, patch, delete, rollout-restart,
+// and logs take namespace; the server still validates the value.
+// TestTakesNamespace_MatchesCatalog fails if the two drift apart. Actions
+// unknown to knownActions fall through to the server's unknown-action
+// error rather than this client-side check.
+func takesNamespace(action string) bool {
+	switch action {
+	case "get", "patch", "delete", "rollout-restart", "logs":
+		return true
+	}
+	return false
+}
+
+// knownActions mirrors the action names registered in internal/catalog.
+// TestKnownActions_MatchesCatalog fails if the two drift apart. It exists
+// so client-side param checks can distinguish a param the action lacks
+// from an action name the server has never heard of.
+func knownActions() map[string]bool {
+	return map[string]bool{
+		"get": true, "patch": true, "rollout-restart": true, "delete": true,
+		"describe-nodes": true, "get-pull-secret-email": true, "list-alerts": true,
+		"logs": true, "aws-get": true, "aws-reboot": true, "aws-terminate": true,
+	}
+}
+
+// actionRunArgs validates positional arguments per action: the kube get
+// action accepts oc-style [resource] [name]; every other action takes only
+// the action name and passes parameters via --param.
+func actionRunArgs(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return invalidUsage(cmd, "missing required argument: action name")
+	}
+	if args[0] == "get" {
+		if len(args) > 3 {
+			return invalidUsage(cmd, "unexpected argument: %s (usage: run get [resource] [name])", args[3])
+		}
+		return nil
+	}
+	if len(args) > 1 {
+		return invalidUsage(cmd, "unexpected argument: %s (use --param for action parameters)", args[1])
+	}
+	return nil
+}
+
+// parseParams builds the server params from positional arguments and flags.
+// For the kube get action the oc form is supported directly:
+//
+//	rta action run get pods -n openshift-monitoring [name]
+//	rta action run get deployments.apps/v1 -n ns [name]
+//	rta action run get --param group=apps --param resource=deployments ...
+//
+// Positional [resource] maps to resource (+group/version when dotted), and
+// [name] narrows a list to one object. Explicit --param values win over the
+// oc-style forms, which keeps params the CLI does not know about working.
+func parseParams(cmd *cobra.Command, action string, args []string) (*map[string]string, error) {
 	raw, _ := cmd.Flags().GetStringSlice("param")
-	params := make(map[string]string, len(raw)+1)
+	params := make(map[string]string, len(raw)+3)
 	for _, kv := range raw {
 		parts := strings.SplitN(kv, "=", 2)
 		if len(parts) != 2 {
 			return nil, invalidUsage(cmd, "invalid --param %q: expected key=value", kv)
 		}
 		params[parts[0]] = parts[1]
+	}
+
+	if action == "get" {
+		if len(args) > 0 && params["resource"] == "" {
+			resource := args[0]
+			// deployments.apps → resource=deployments, group=apps;
+			// deployments.apps/v1 → +version=v1.
+			if dot := strings.Index(resource, "."); dot > 0 && dot < len(resource)-1 {
+				params["resource"] = resource[:dot]
+				rest := resource[dot+1:]
+				if slash := strings.Index(rest, "/"); slash > 0 && slash < len(rest)-1 {
+					params["group"] = rest[:slash]
+					params["version"] = rest[slash+1:]
+				} else {
+					params["group"] = rest
+				}
+			} else if slash := strings.Index(resource, "/"); slash > 0 && slash < len(resource)-1 {
+				// core resource with explicit version: pods/v1
+				params["resource"] = resource[:slash]
+				params["version"] = resource[slash+1:]
+			} else {
+				params["resource"] = resource
+			}
+		}
+		if len(args) > 1 && params["name"] == "" {
+			params["name"] = args[1]
+		}
+		// A named group without a version can never resolve to a GVR; fail
+		// fast instead of letting the server report a missing resource.
+		if params["group"] != "" && params["version"] == "" {
+			return nil, invalidUsage(cmd, "group %q needs a version; use <resource>.<group>/<version>, e.g. deployments.apps/v1, or --param version=v1", params["group"])
+		}
+	}
+
+	// -n works like oc: it fills the namespace param of any action that has
+	// one, and fails fast on actions that don't, rather than being silently
+	// dropped and surfacing as a server-side error three network hops later.
+	// takesNamespace mirrors the catalog registrations (the CLI deliberately
+	// does not import internal/catalog, which would pull the AWS SDK into
+	// the binary); TestTakesNamespace_MatchesCatalog fails if they drift.
+	if ns := fromFlag(cmd, "namespace"); ns != "" {
+		// An unknown action name falls through to the server's
+		// unknown-action error; only a known action lacking a namespace
+		// param is a client-side usage error.
+		if knownActions()[action] && !takesNamespace(action) {
+			return nil, invalidUsage(cmd, "-n/--namespace: action %q has no namespace parameter", action)
+		}
+		if takesNamespace(action) && params["namespace"] == "" {
+			params["namespace"] = ns
+		}
 	}
 
 	return executionParams(action, params), nil

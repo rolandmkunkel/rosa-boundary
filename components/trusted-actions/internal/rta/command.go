@@ -110,15 +110,15 @@ func fromFlag(cmd *cobra.Command, name string) string {
 }
 
 func addOutputFormatFlag(cmd *cobra.Command) {
-	cmd.Flags().StringP("output", "o", "text", "Result format: text or json")
+	cmd.Flags().StringP("output", "o", "text", "Result format: text, table (kube resource list), or json; run output prints as YAML documents in text mode")
 	_ = cmd.RegisterFlagCompletionFunc("output", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-		return []string{"text", "json"}, cobra.ShellCompDirectiveNoFileComp
+		return []string{"text", "table", "json"}, cobra.ShellCompDirectiveNoFileComp
 	})
 }
 
 func validateFormat(cmd *cobra.Command) error {
-	if f := fromFlag(cmd, "output"); f != "text" && f != "json" {
-		return invalidUsage(cmd, "invalid --output %q: expected text or json", f)
+	if f := fromFlag(cmd, "output"); f != "text" && f != "table" && f != "json" {
+		return invalidUsage(cmd, "invalid --output %q: expected text, table, or json", f)
 	}
 	return nil
 }

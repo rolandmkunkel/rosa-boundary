@@ -36,6 +36,10 @@ func (g *commandGroup) executionTailCommand() *cobra.Command {
 		Long:  "Show recent runs for a cluster, then poll for new runs and results.\nThis is best-effort polling, not a lossless event feed or live stdout stream.",
 		Args:  rejectUnknownArgsAndSuggestSimilar,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateFormat(cmd); err != nil {
+				return err
+			}
+
 			cluster := strings.TrimSpace(fromFlag(cmd, "cluster"))
 			if cluster == "" {
 				return invalidUsage(cmd, "--cluster is required and must not be blank")
@@ -72,9 +76,10 @@ func (g *commandGroup) executionTailCommand() *cobra.Command {
 				ctx, cancel = context.WithTimeout(ctx, g.timeout("timeout"))
 				defer cancel()
 			}
+			format := outputFormat(cmd)
 			t := executionTail{
 				client: client, cluster: cluster, out: cmd.OutOrStdout(), diagnostics: cmd.ErrOrStderr(), cursor: cursor,
-				seen: make(map[uuid.UUID]bool), tracked: make(map[uuid.UUID]openapi.Execution),
+				seen: make(map[uuid.UUID]bool), tracked: make(map[uuid.UUID]openapi.Execution), format: format, yaml: newYAMLPrinter(),
 			}
 			err = t.snapshot(ctx, lines, noFollow)
 			if err == nil && !noFollow {
@@ -88,8 +93,9 @@ func (g *commandGroup) executionTailCommand() *cobra.Command {
 	}
 	cmd.Flags().String("cluster", "", "Target cluster ID (required)")
 	cmd.Flags().IntP("lines", "n", tailDefaultLines, "Maximum recent runs to show (0 to skip history; all matching runs with --since unless set)")
-	cmd.Flags().String("since", "", "Show runs since an RFC3339 timestamp or a duration ago (e.g. 1h or 7d)")
 	cmd.Flags().Bool("no-follow", false, "Print the recent runs and exit")
+	cmd.Flags().String("since", "", "Show runs since an RFC3339 timestamp or a duration ago (e.g. 1h or 7d)")
+	addOutputFormatFlag(cmd)
 	return cmd
 }
 
@@ -99,6 +105,8 @@ type executionTail struct {
 	out         io.Writer
 	diagnostics io.Writer
 	cursor      time.Time
+	format      string
+	yaml        *yamlPrinter
 	seen        map[uuid.UUID]bool // IDs at the inclusive cursor (or in the initial snapshot)
 	tracked     map[uuid.UUID]openapi.Execution
 }
@@ -237,8 +245,10 @@ func (t *executionTail) poll(ctx context.Context) error {
 	return nil
 }
 
+// printRun and result-line status go to diagnostics: stdout carries only the
+// action payloads, so tail output stays pipeable.
 func (t *executionTail) printRun(run openapi.Execution) error {
-	_, err := fmt.Fprintf(t.out, "%s  %s  %s  %s\n", run.Id, run.Action, run.CreatedAt.UTC().Format(time.RFC3339Nano), run.Status)
+	_, err := fmt.Fprintf(t.diagnostics, "%s  %s  %s  %s\n", run.Id, run.Action, run.CreatedAt.UTC().Format(time.RFC3339Nano), run.Status)
 	return err
 }
 
@@ -268,18 +278,29 @@ func (t *executionTail) result(ctx context.Context, run openapi.Execution) error
 			return t.resultReadError(run, err)
 		}
 	}
-	if _, err := fmt.Fprintf(t.out, "%s  result: %s\n", run.Id, run.Status); err != nil {
+	if _, err := fmt.Fprintf(t.diagnostics, "%s  result: %s\n", run.Id, run.Status); err != nil {
 		return err
 	}
 	delete(t.tracked, run.Id)
 	switch {
-	case output != nil:
-		return writeJSON(t.out, output)
+	case output != nil && (output.Message != "" || len(output.Resources) > 0):
+		if t.format == "json" {
+			return writeJSON(t.out, output)
+		}
+		if output.Message != "" {
+			if _, err := fmt.Fprintln(t.diagnostics, output.Message); err != nil {
+				return err
+			}
+		}
+		if len(output.Resources) > 0 {
+			return t.writeResources(t.out, output.Resources)
+		}
+		return nil
 	case run.Reason != nil && *run.Reason != "":
-		_, err := fmt.Fprintln(t.out, *run.Reason)
+		_, err := fmt.Fprintln(t.diagnostics, *run.Reason)
 		return err
 	case run.Status == openapi.ExecutionStatusSucceeded:
-		_, err := fmt.Fprintln(t.out, "No output available.")
+		_, err := fmt.Fprintln(t.diagnostics, "No output available.")
 		return err
 	}
 	return nil

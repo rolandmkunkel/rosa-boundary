@@ -143,11 +143,13 @@ func (g *commandGroup) executionOutputCommand() *cobra.Command {
 
 				w := cmd.OutOrStdout()
 				if output.Message != "" {
-					fmt.Fprintln(w, output.Message)
+					fmt.Fprintln(cmd.ErrOrStderr(), output.Message)
 				}
 				if len(output.Resources) > 0 {
-					fmt.Fprintf(w, "\nResources (%d):\n", len(output.Resources))
-					if err := writeJSON(w, output.Resources); err != nil {
+					if outputFormat(cmd) == "table" {
+						fmt.Fprintf(w, "\nResources (%d):\n", len(output.Resources))
+					}
+					if err := writeResources(cmd, w, output.Resources); err != nil {
 						return err
 					}
 				}
